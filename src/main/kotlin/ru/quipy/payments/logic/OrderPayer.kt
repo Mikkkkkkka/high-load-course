@@ -3,9 +3,11 @@ package ru.quipy.payments.logic
 import jakarta.annotation.PreDestroy
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Timer
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
 import ru.quipy.common.utils.NamedThreadFactory
@@ -20,6 +22,7 @@ import java.util.concurrent.TimeUnit
 class OrderPayer(
     meterRegistry: MeterRegistry,
     private val paymentAdmission: PaymentAdmission,
+    @Value("\${payment.service-name}") serviceName: String,
 ) {
 
     companion object {
@@ -31,6 +34,9 @@ class OrderPayer(
 
     @Autowired
     private lateinit var paymentService: PaymentService
+
+    private val executorWait = meterRegistry.paymentStageTimer(serviceName, "submission_queue")
+    private val creationTime = meterRegistry.paymentStageTimer(serviceName, "create_payment")
 
     private val paymentExecutor = ThreadPoolExecutor(
         16,
@@ -49,6 +55,7 @@ class OrderPayer(
         ) { executor ->
             executor.queue.size.toDouble()
         }
+            .tag("service", serviceName)
             .register(meterRegistry)
 
         Gauge.builder(
@@ -57,6 +64,7 @@ class OrderPayer(
         ) { executor ->
             executor.activeCount.toDouble()
         }
+            .tag("service", serviceName)
             .register(meterRegistry)
     }
 
@@ -65,14 +73,15 @@ class OrderPayer(
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
+        val enqueuedAt = System.nanoTime()
         paymentExecutor.submit {
+            executorWait.record(System.nanoTime() - enqueuedAt, TimeUnit.NANOSECONDS)
             try {
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
+                val sample = Timer.start()
+                val createdEvent = try {
+                    paymentESService.create { it.create(paymentId, orderId, amount) }
+                } finally {
+                    sample.stop(creationTime)
                 }
                 logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 

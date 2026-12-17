@@ -1,5 +1,6 @@
 package ru.quipy.custom
 
+import io.micrometer.core.instrument.Timer
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.payments.logic.PaymentAccountProperties
@@ -20,6 +21,7 @@ class PaymentAccountScheduler(
     properties: PaymentAccountProperties,
     private val paymentHandler: (PaymentTask) -> Unit,
     private val failureHandler: (PaymentTask, String) -> Unit,
+    private val queueWait: Timer,
     queueCapacity: Int = 1_000,
 ) : AutoCloseable {
     init {
@@ -27,8 +29,10 @@ class PaymentAccountScheduler(
         require(properties.parallelRequests > 0)
     }
 
+    private data class QueuedTask(val payment: PaymentTask, val submittedAt: Long)
+
     private val logger = LoggerFactory.getLogger(javaClass)
-    private val queue = LinkedBlockingQueue<PaymentTask>(queueCapacity)
+    private val queue = LinkedBlockingQueue<QueuedTask>(queueCapacity)
     private val active = AtomicInteger()
     private val workers = Executors.newFixedThreadPool(
         properties.parallelRequests, NamedThreadFactory("payment-${properties.accountName}-http")
@@ -43,18 +47,20 @@ class PaymentAccountScheduler(
     fun submit(task: PaymentTask) {
         when {
             closed -> fail(task, "Payment scheduler stopped")
-            !queue.offer(task) -> fail(task, "Payment queue full")
+            !queue.offer(QueuedTask(task, System.nanoTime())) -> fail(task, "Payment queue full")
         }
     }
 
     private fun processQueue() {
         while (!closed) {
-            val task = try {
+            val queued = try {
                 queue.poll(1, TimeUnit.SECONDS) ?: continue
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return
             }
+            val task = queued.payment
+            queueWait.record(System.nanoTime() - queued.submittedAt, TimeUnit.NANOSECONDS)
             active.incrementAndGet()
             try {
                 if (System.currentTimeMillis() >= task.deadline) {
@@ -90,7 +96,7 @@ class PaymentAccountScheduler(
         workers.shutdown()
         while (true) {
             val task = queue.poll() ?: break
-            fail(task, "Payment scheduler stopped")
+            fail(task.payment, "Payment scheduler stopped")
         }
     }
 }

@@ -38,7 +38,11 @@ class PaymentExternalSystemAdapterImpl(
 
     private enum class RetryReason { TEMPORARY_ERROR, PROVIDER_TIMEOUT }
 
-    private data class PaymentAttempt(val task: PaymentTask, val retryReason: RetryReason?)
+    private data class PaymentAttempt(
+        val task: PaymentTask,
+        val retryReason: RetryReason?,
+        val startedAt: Long = System.nanoTime(),
+    )
 
     companion object {
         private const val MAX_TEMPORARY_ERROR_RETRIES = 1
@@ -65,6 +69,12 @@ class PaymentExternalSystemAdapterImpl(
     private val responseLatency = latencyTimer("response")
     private val timeoutLatency = latencyTimer("provider_timeout")
     private val transportErrorLatency = latencyTimer("transport_error")
+    private val httpSetup = meterRegistry.paymentStageTimer(serviceName, "http_setup", accountName)
+    private val quotaWait = meterRegistry.paymentStageTimer(serviceName, "rate_limit", accountName)
+    private val submissionTime = meterRegistry.paymentStageTimer(serviceName, "persist_submission", accountName)
+    private val resultTime = meterRegistry.paymentStageTimer(serviceName, "persist_result", accountName)
+    private val sendDeadline = meterRegistry.paymentDeadlineTimer(serviceName, "send", accountName)
+    private val httpAttempts = meterRegistry.counter("payment.http.attempts", "service", serviceName, "account", accountName)
 
     private val client = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
@@ -72,18 +82,25 @@ class PaymentExternalSystemAdapterImpl(
         .addNetworkInterceptor { chain ->
             val attempt = requireNotNull(chain.request().tag(PaymentAttempt::class.java))
             val task = attempt.task
-            sendWindow.tickBlocking(task.deadline)
+            httpSetup.record(System.nanoTime() - attempt.startedAt, TimeUnit.NANOSECONDS)
+            quotaWait.record(Runnable { sendWindow.tickBlocking(task.deadline) })
             if (attempt.retryReason == null) {
                 admission?.release(task.paymentId)
                 queueWait.record(Duration.ofMillis((now() - task.paymentStartedAt).coerceAtLeast(0)))
             }
             val request = withProviderTimeout(chain.request(), task.deadline)
             attempt.retryReason?.let { retryCounters.getValue(it).increment() }
+            sendDeadline.record((task.deadline - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            httpAttempts.increment()
             val startedAt = System.nanoTime()
             try {
                 val response = chain.proceed(request)
                 val timer = if (response.code == HTTP_CLIENT_TIMEOUT) timeoutLatency else responseLatency
                 timer.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
+                meterRegistry.counter(
+                    "payment.http.status", "service", serviceName, "account", accountName,
+                    "status", response.code.toString(),
+                ).increment()
                 response
             } catch (e: IOException) {
                 transportErrorLatency.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
@@ -95,7 +112,8 @@ class PaymentExternalSystemAdapterImpl(
     private val scheduler = PaymentAccountScheduler(
         properties = properties,
         paymentHandler = ::performPayment,
-        failureHandler = ::recordFailure
+        failureHandler = ::recordFailure,
+        queueWait = meterRegistry.paymentStageTimer(serviceName, "account_queue", accountName),
     )
 
     private val queueWait = Timer.builder("payment.queue.wait")
@@ -119,21 +137,21 @@ class PaymentExternalSystemAdapterImpl(
 
     init {
         Gauge.builder("payment.queue.size", scheduler) { it.queueSize().toDouble() }
-            .tag("account", accountName).register(meterRegistry)
+            .tags("service", serviceName, "account", accountName).register(meterRegistry)
         Gauge.builder("payment.active", scheduler) { it.activePayments().toDouble() }
-            .tag("account", accountName).register(meterRegistry)
+            .tags("service", serviceName, "account", accountName).register(meterRegistry)
+        Gauge.builder("payment.parallel.limit", properties) { it.parallelRequests.toDouble() }
+            .tags("service", serviceName, "account", accountName).register(meterRegistry)
     }
 
     private fun recordFailure(task: PaymentTask, reason: String) {
         admission?.release(task.paymentId)
-        meterRegistry.counter("payment.rejected", "account", accountName, "reason", reason).increment()
+        meterRegistry.counter("payment.rejected", "service", serviceName, "account", accountName, "reason", reason).increment()
         val transactionId = UUID.randomUUID()
         paymentESService.update(task.paymentId) {
             it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - task.paymentStartedAt))
         }
-        paymentESService.update(task.paymentId) {
-            it.logProcessing(false, now(), transactionId, reason)
-        }
+        persistResult(task.paymentId, transactionId, false, reason)
     }
 
     override fun close() = scheduler.close()
@@ -169,14 +187,16 @@ class PaymentExternalSystemAdapterImpl(
 
         val transactionId = UUID.randomUUID()
 
-        paymentESService.update(paymentId) {
-            it.logSubmission(
-                success = true,
-                transactionId,
-                now(),
-                Duration.ofMillis(now() - paymentStartedAt)
-            )
-        }
+        submissionTime.record(Runnable {
+            paymentESService.update(paymentId) {
+                it.logSubmission(
+                    success = true,
+                    transactionId,
+                    now(),
+                    Duration.ofMillis(now() - paymentStartedAt)
+                )
+            }
+        })
 
         logger.info(
             "[$accountName] Prepared: $paymentId , txId: $transactionId"
@@ -199,9 +219,7 @@ class PaymentExternalSystemAdapterImpl(
 
             val remainingMillis = task.deadline - now()
             if (remainingMillis <= 0) {
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "Payment deadline expired")
-                }
+                persistResult(paymentId, transactionId, false, "Payment deadline expired")
                 return
             }
             val body = sendPayment(request, task, transactionId)
@@ -212,9 +230,7 @@ class PaymentExternalSystemAdapterImpl(
                         "succeeded: ${body.result}, " +
                         "message: ${body.message}"
             )
-            paymentESService.update(paymentId) {
-                it.logProcessing(body.result, now(), transactionId, reason = body.message)
-            }
+            persistResult(paymentId, transactionId, body.result, body.message)
         } catch (e: Exception) {
             when (e) {
                 is SocketTimeoutException -> {
@@ -224,14 +240,7 @@ class PaymentExternalSystemAdapterImpl(
                         e
                     )
 
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(
-                            false,
-                            now(),
-                            transactionId,
-                            reason = "Request timeout."
-                        )
-                    }
+                    persistResult(paymentId, transactionId, false, "Request timeout.")
                 }
 
                 else -> {
@@ -241,19 +250,20 @@ class PaymentExternalSystemAdapterImpl(
                         e
                     )
 
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(
-                            false,
-                            now(),
-                            transactionId,
-                            reason = e.message
-                        )
-                    }
+                    persistResult(paymentId, transactionId, false, e.message)
                 }
             }
         } finally {
             admission?.release(paymentId)
         }
+    }
+
+    private fun persistResult(paymentId: UUID, transactionId: UUID, result: Boolean, reason: String?) {
+        resultTime.record(Runnable {
+            paymentESService.update(paymentId) {
+                it.logProcessing(result, now(), transactionId, reason = reason)
+            }
+        })
     }
 
     private fun sendPayment(request: Request, task: PaymentTask, transactionId: UUID): ExternalSysResponse {
