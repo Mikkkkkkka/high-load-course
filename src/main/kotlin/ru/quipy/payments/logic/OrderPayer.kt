@@ -16,8 +16,6 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -25,10 +23,10 @@ import java.util.concurrent.atomic.AtomicInteger
 class OrderPayer(
     meterRegistry: MeterRegistry,
     private val paymentAdmission: PaymentAdmission,
-    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentHistory: PaymentEventHistory,
     private val paymentService: PaymentService,
     @param:Qualifier("paymentJdbcDispatcher") private val jdbcDispatcher: CoroutineDispatcher,
-    @Value("\${payment.jdbc.parallelism:16}") parallelism: Int,
+    @Value("\${payment.jdbc.parallelism}") parallelism: Int,
     @Value("\${payment.preparation.queue-capacity:1024}") queueCapacity: Int,
 ) {
     private data class PaymentPreparation(
@@ -76,10 +74,10 @@ class OrderPayer(
     private suspend fun prepare(task: PaymentPreparation) {
         active.incrementAndGet()
         try {
-            withContext(jdbcDispatcher) {
-                paymentESService.create { it.create(task.paymentId, task.orderId, task.amount) }
+            val created = withContext(jdbcDispatcher) {
+                paymentHistory.recordCreation(task.paymentId, task.orderId, task.amount)
             }
-            paymentService.submitPaymentRequest(task.paymentId, task.amount, task.createdAt, task.deadline)
+            paymentService.submitPaymentRequest(created, task.createdAt, task.deadline)
         } catch (e: CancellationException) {
             paymentAdmission.release(task.paymentId)
             throw e

@@ -5,7 +5,7 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.api.PaymentCreatedEvent
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.Executors
@@ -24,6 +24,12 @@ class PaymentSystemImpl(
     override suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         for (account in paymentAccounts) {
             account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline)
+        }
+    }
+
+    override suspend fun submitPaymentRequest(created: PaymentCreatedEvent, paymentStartedAt: Long, deadline: Long) {
+        for (account in paymentAccounts) {
+            account.performPaymentAsync(created, paymentStartedAt, deadline)
         }
     }
 }

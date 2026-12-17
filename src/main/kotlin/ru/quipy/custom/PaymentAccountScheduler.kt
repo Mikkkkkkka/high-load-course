@@ -6,6 +6,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
+import ru.quipy.payments.api.PaymentCreatedEvent
 import ru.quipy.payments.logic.PaymentAccountProperties
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -16,6 +17,7 @@ data class PaymentTask(
     val amount: Int,
     val paymentStartedAt: Long,
     val deadline: Long,
+    val created: PaymentCreatedEvent? = null,
 )
 
 class PaymentAccountScheduler(

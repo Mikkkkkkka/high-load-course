@@ -12,8 +12,6 @@ import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
 import java.net.URI
 import java.net.http.HttpClient
@@ -62,12 +60,12 @@ class PaymentAccountsConfig {
     @Bean
     @OptIn(ExperimentalCoroutinesApi::class)
     fun paymentJdbcDispatcher(
-        @Value("\${payment.jdbc.parallelism:16}") parallelism: Int,
+        @Value("\${payment.jdbc.parallelism}") parallelism: Int,
     ): CoroutineDispatcher = Dispatchers.IO.limitedParallelism(parallelism)
 
     @Bean
     fun accountAdapters(
-        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+        paymentHistory: PaymentEventHistory,
         meterRegistry: MeterRegistry,
         admission: PaymentAdmission,
         @Qualifier("paymentJdbcDispatcher") jdbcDispatcher: CoroutineDispatcher,
@@ -99,7 +97,7 @@ class PaymentAccountsConfig {
         adapters = accounts.map {
             PaymentExternalSystemAdapterImpl(
                 it,
-                paymentService,
+                paymentHistory,
                 paymentProviderHostPort,
                 token,
                 meterRegistry,

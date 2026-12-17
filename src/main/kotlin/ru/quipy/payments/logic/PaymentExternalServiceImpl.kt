@@ -11,11 +11,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.slf4j.LoggerFactory
-import ru.quipy.core.EventSourcingService
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.custom.PaymentAccountScheduler
 import ru.quipy.custom.PaymentTask
-import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.api.PaymentCreatedEvent
 import java.io.IOException
 import java.net.HttpURLConnection.HTTP_CLIENT_TIMEOUT
 import java.net.SocketTimeoutException
@@ -32,7 +31,7 @@ import kotlin.coroutines.cancellation.CancellationException
 // Advice: always treat time as a Duration
 class PaymentExternalSystemAdapterImpl(
     private val properties: PaymentAccountProperties,
-    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentHistory: PaymentEventHistory,
     private val paymentProviderHostPort: String,
     private val token: String,
     private val meterRegistry: MeterRegistry,
@@ -105,14 +104,8 @@ class PaymentExternalSystemAdapterImpl(
     private suspend fun recordFailure(task: PaymentTask, reason: String) {
         admission?.release(task.paymentId)
         meterRegistry.counter("payment.rejected", "account", accountName, "reason", reason).increment()
-        val transactionId = UUID.randomUUID()
         withContext(jdbcDispatcher) {
-            paymentESService.update(task.paymentId) {
-                it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - task.paymentStartedAt))
-            }
-            paymentESService.update(task.paymentId) {
-                it.logProcessing(false, now(), transactionId, reason)
-            }
+            paymentHistory.recordFailure(task, UUID.randomUUID(), reason)
         }
     }
 
@@ -123,9 +116,13 @@ class PaymentExternalSystemAdapterImpl(
         amount: Int,
         paymentStartedAt: Long,
         deadline: Long
-    ) {
-        val task = PaymentTask(paymentId, amount, paymentStartedAt, deadline)
-        if (minAmount > 0 && amount < minAmount) {
+    ) = submit(PaymentTask(paymentId, amount, paymentStartedAt, deadline))
+
+    override suspend fun performPaymentAsync(created: PaymentCreatedEvent, paymentStartedAt: Long, deadline: Long) =
+        submit(PaymentTask(created.paymentId, created.amount, paymentStartedAt, deadline, created))
+
+    private suspend fun submit(task: PaymentTask) {
+        if (minAmount > 0 && task.amount < minAmount) {
             recordFailure(task, "Payment amount below minimum")
             return
         }
@@ -137,15 +134,8 @@ class PaymentExternalSystemAdapterImpl(
         val paymentId = task.paymentId
         val transactionId = UUID.randomUUID()
         try {
-            withContext(jdbcDispatcher) {
-                paymentESService.update(paymentId) {
-                    it.logSubmission(
-                        success = true,
-                        transactionId,
-                        now(),
-                        Duration.ofMillis(now() - task.paymentStartedAt)
-                    )
-                }
+            val submission = withContext(jdbcDispatcher) {
+                paymentHistory.recordSubmission(task, transactionId)
             }
             val result = try {
                 sendPayment(task, transactionId)
@@ -162,9 +152,7 @@ class PaymentExternalSystemAdapterImpl(
                         "succeeded: ${result.result}, message: ${result.message}"
             )
             withContext(jdbcDispatcher) {
-                paymentESService.update(paymentId) {
-                    it.logProcessing(result.result, now(), transactionId, reason = result.message)
-                }
+                paymentHistory.recordResult(submission, result.result, result.message)
             }
         } finally {
             admission?.release(paymentId)
