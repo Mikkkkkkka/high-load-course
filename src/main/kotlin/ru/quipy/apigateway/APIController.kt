@@ -1,29 +1,22 @@
 package ru.quipy.apigateway
 
-import io.micrometer.core.instrument.MeterRegistry
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.*
 import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.logic.OrderPayer
 import ru.quipy.payments.logic.PaymentAdmission
-import ru.quipy.payments.logic.paymentDeadlineTimer
 import java.util.*
-import java.util.concurrent.TimeUnit
 
 @RestController
 class APIController(
     private val orderRepository: OrderRepository,
     private val orderPayer: OrderPayer,
     private val paymentAdmission: PaymentAdmission,
-    meterRegistry: MeterRegistry,
-    @Value("\${payment.service-name}") serviceName: String,
 ) {
 
     val logger: Logger = LoggerFactory.getLogger(APIController::class.java)
-    private val requestDeadline = meterRegistry.paymentDeadlineTimer(serviceName, "ingress")
 
     @PostMapping("/users")
     fun createUser(@RequestBody req: CreateUserRequest): User {
@@ -62,7 +55,6 @@ class APIController(
 
     @PostMapping("/orders/{orderId}/payment")
     fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): PaymentSubmissionDto {
-        requestDeadline.record((deadline - System.currentTimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
         val order = orderRepository.findById(orderId)
             ?: throw IllegalArgumentException("No such order $orderId")
         val paymentId = UUID.randomUUID()
