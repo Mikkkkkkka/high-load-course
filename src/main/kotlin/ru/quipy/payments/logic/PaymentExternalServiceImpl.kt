@@ -5,9 +5,11 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.future.asDeferred
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.slf4j.LoggerFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.common.utils.SlidingWindowRateLimiter
@@ -17,9 +19,14 @@ import ru.quipy.payments.api.PaymentAggregate
 import java.io.IOException
 import java.net.HttpURLConnection.HTTP_CLIENT_TIMEOUT
 import java.net.SocketTimeoutException
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 
 // Advice: always treat time as a Duration
@@ -29,6 +36,7 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     private val meterRegistry: MeterRegistry,
+    private val jdbcDispatcher: CoroutineDispatcher,
     rateWindow: Duration = Duration.ofMillis(1000),
     private val admission: PaymentAdmission? = null,
     private val retryMinAmount: Int = 0,
@@ -38,16 +46,17 @@ class PaymentExternalSystemAdapterImpl(
 
     private enum class RetryReason { TEMPORARY_ERROR, PROVIDER_TIMEOUT }
 
-    private data class PaymentAttempt(val task: PaymentTask, val retryReason: RetryReason?)
-
     companion object {
         private const val MAX_TEMPORARY_ERROR_RETRIES = 1
         private const val MAX_PROVIDER_TIMEOUT_RETRIES = 2
         private const val RESPONSE_RESERVE_MILLIS = 200
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
-        val emptyBody = ByteArray(0).toRequestBody(null)
         val mapper = ObjectMapper().registerKotlinModule()
+        private val client = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build()
     }
 
     private val serviceName = properties.serviceName
@@ -55,42 +64,27 @@ class PaymentExternalSystemAdapterImpl(
     private val sendWindow = admission?.sendWindow
         ?: SlidingWindowRateLimiter(properties.rateLimitPerSec.toLong(), rateWindow)
 
+    private val processUrl = "http://$paymentProviderHostPort/external/process".toHttpUrl().newBuilder()
+        .addQueryParameter("serviceName", serviceName)
+        .addQueryParameter("token", token)
+        .addQueryParameter("accountName", accountName)
+        .build()
+
     private val retryCounters = RetryReason.entries.associateWith { reason ->
         meterRegistry.counter(
             "payment.http.retries", "service", serviceName, "account", accountName,
             "reason", reason.name.lowercase(),
         )
     }
-
     private val responseLatency = latencyTimer("response")
     private val timeoutLatency = latencyTimer("provider_timeout")
     private val transportErrorLatency = latencyTimer("transport_error")
 
-    private val client = OkHttpClient.Builder()
-        .retryOnConnectionFailure(false)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .addNetworkInterceptor { chain ->
-            val attempt = requireNotNull(chain.request().tag(PaymentAttempt::class.java))
-            val task = attempt.task
-            sendWindow.tickBlocking(task.deadline)
-            if (attempt.retryReason == null) {
-                admission?.release(task.paymentId)
-                queueWait.record(Duration.ofMillis((now() - task.paymentStartedAt).coerceAtLeast(0)))
-            }
-            val request = withProviderTimeout(chain.request(), task.deadline)
-            attempt.retryReason?.let { retryCounters.getValue(it).increment() }
-            val startedAt = System.nanoTime()
-            try {
-                val response = chain.proceed(request)
-                val timer = if (response.code == HTTP_CLIENT_TIMEOUT) timeoutLatency else responseLatency
-                timer.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
-                response
-            } catch (e: IOException) {
-                transportErrorLatency.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
-                throw e
-            }
-        }
-        .build()
+    private fun latencyTimer(outcome: String) = Timer.builder("payment.http.response")
+        .description("Time from starting a payment HTTP call to receiving response headers")
+        .tags("service", serviceName, "account", accountName, "outcome", outcome)
+        .publishPercentiles(0.5, 0.9, 0.99)
+        .register(meterRegistry)
 
     private val scheduler = PaymentAccountScheduler(
         properties = properties,
@@ -101,22 +95,6 @@ class PaymentExternalSystemAdapterImpl(
     private val queueWait = Timer.builder("payment.queue.wait")
         .tag("account", accountName).register(meterRegistry)
 
-    private fun latencyTimer(outcome: String) = Timer.builder("payment.http.response")
-        .description("Time from sending a payment attempt to receiving response headers")
-        .tags("service", serviceName, "account", accountName, "outcome", outcome)
-        .publishPercentiles(0.5, 0.9, 0.99)
-        .register(meterRegistry)
-
-    private fun withProviderTimeout(request: Request, deadline: Long): Request {
-        if (providerTimeoutMillis == 0L) return request
-        val timeoutMillis = minOf(providerTimeoutMillis, deadline - now() - RESPONSE_RESERVE_MILLIS)
-        if (timeoutMillis <= 0) throw SocketTimeoutException("Payment deadline expired")
-        val url = request.url.newBuilder()
-            .addQueryParameter("timeout", Duration.ofMillis(timeoutMillis).toString())
-            .build()
-        return request.newBuilder().url(url).build()
-    }
-
     init {
         Gauge.builder("payment.queue.size", scheduler) { it.queueSize().toDouble() }
             .tag("account", accountName).register(meterRegistry)
@@ -124,32 +102,29 @@ class PaymentExternalSystemAdapterImpl(
             .tag("account", accountName).register(meterRegistry)
     }
 
-    private fun recordFailure(task: PaymentTask, reason: String) {
+    private suspend fun recordFailure(task: PaymentTask, reason: String) {
         admission?.release(task.paymentId)
         meterRegistry.counter("payment.rejected", "account", accountName, "reason", reason).increment()
         val transactionId = UUID.randomUUID()
-        paymentESService.update(task.paymentId) {
-            it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - task.paymentStartedAt))
-        }
-        paymentESService.update(task.paymentId) {
-            it.logProcessing(false, now(), transactionId, reason)
+        withContext(jdbcDispatcher) {
+            paymentESService.update(task.paymentId) {
+                it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - task.paymentStartedAt))
+            }
+            paymentESService.update(task.paymentId) {
+                it.logProcessing(false, now(), transactionId, reason)
+            }
         }
     }
 
     override fun close() = scheduler.close()
 
-    override fun performPaymentAsync(
+    override suspend fun performPaymentAsync(
         paymentId: UUID,
         amount: Int,
         paymentStartedAt: Long,
         deadline: Long
     ) {
-        val task = PaymentTask(
-            paymentId = paymentId,
-            amount = amount,
-            paymentStartedAt = paymentStartedAt,
-            deadline = deadline
-        )
+        val task = PaymentTask(paymentId, amount, paymentStartedAt, deadline)
         if (minAmount > 0 && amount < minAmount) {
             recordFailure(task, "Payment amount below minimum")
             return
@@ -158,97 +133,37 @@ class PaymentExternalSystemAdapterImpl(
     }
 
 
-    private fun performPayment(task: PaymentTask) {
+    private suspend fun performPayment(task: PaymentTask) {
         val paymentId = task.paymentId
-        val amount = task.amount
-        val paymentStartedAt = task.paymentStartedAt
-
-        logger.warn(
-            "[$accountName] Submitting payment request for payment $paymentId"
-        )
-
         val transactionId = UUID.randomUUID()
-
-        paymentESService.update(paymentId) {
-            it.logSubmission(
-                success = true,
-                transactionId,
-                now(),
-                Duration.ofMillis(now() - paymentStartedAt)
-            )
-        }
-
-        logger.info(
-            "[$accountName] Prepared: $paymentId , txId: $transactionId"
-        )
-
         try {
-            val request = Request.Builder().run {
-                url(
-                    "http://$paymentProviderHostPort" +
-                            "/external/process" +
-                            "?serviceName=$serviceName" +
-                            "&token=$token" +
-                            "&accountName=$accountName" +
-                            "&transactionId=$transactionId" +
-                            "&paymentId=$paymentId" +
-                            "&amount=$amount"
-                )
-                post(emptyBody)
-            }.build()
-
-            val remainingMillis = task.deadline - now()
-            if (remainingMillis <= 0) {
+            withContext(jdbcDispatcher) {
                 paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "Payment deadline expired")
+                    it.logSubmission(
+                        success = true,
+                        transactionId,
+                        now(),
+                        Duration.ofMillis(now() - task.paymentStartedAt)
+                    )
                 }
-                return
             }
-            val body = sendPayment(request, task, transactionId)
-            logger.warn(
-                "[$accountName] Payment processed for " +
-                        "txId: $transactionId, " +
-                        "payment: $paymentId, " +
-                        "succeeded: ${body.result}, " +
-                        "message: ${body.message}"
+            val result = try {
+                sendPayment(task, transactionId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
+                val reason = if (e is HttpTimeoutException || e is SocketTimeoutException) "Request timeout." else e.message
+                ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, reason)
+            }
+
+            logger.debug(
+                "[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, " +
+                        "succeeded: ${result.result}, message: ${result.message}"
             )
-            paymentESService.update(paymentId) {
-                it.logProcessing(body.result, now(), transactionId, reason = body.message)
-            }
-        } catch (e: Exception) {
-            when (e) {
-                is SocketTimeoutException -> {
-                    logger.error(
-                        "[$accountName] Payment timeout for " +
-                                "txId: $transactionId, payment: $paymentId",
-                        e
-                    )
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(
-                            false,
-                            now(),
-                            transactionId,
-                            reason = "Request timeout."
-                        )
-                    }
-                }
-
-                else -> {
-                    logger.error(
-                        "[$accountName] Payment failed for " +
-                                "txId: $transactionId, payment: $paymentId",
-                        e
-                    )
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(
-                            false,
-                            now(),
-                            transactionId,
-                            reason = e.message
-                        )
-                    }
+            withContext(jdbcDispatcher) {
+                paymentESService.update(paymentId) {
+                    it.logProcessing(result.result, now(), transactionId, reason = result.message)
                 }
             }
         } finally {
@@ -256,41 +171,75 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
-    private fun sendPayment(request: Request, task: PaymentTask, transactionId: UUID): ExternalSysResponse {
+    private suspend fun sendPayment(task: PaymentTask, transactionId: UUID): ExternalSysResponse {
         val txId = transactionId.toString()
         val paymentId = task.paymentId.toString()
+        val url = processUrl.newBuilder()
+            .addQueryParameter("transactionId", txId)
+            .addQueryParameter("paymentId", paymentId)
+            .addQueryParameter("amount", task.amount.toString())
+            .build()
         var retries = 0
         var retryReason: RetryReason? = null
         while (true) {
             val remainingMillis = task.deadline - now()
             if (remainingMillis <= 0) throw SocketTimeoutException("Payment deadline expired")
 
-            val attemptRequest = request.newBuilder()
-                .tag(PaymentAttempt::class.java, PaymentAttempt(task, retryReason))
-                .build()
-            val call = client.newCall(attemptRequest)
-            call.timeout().timeout(remainingMillis, TimeUnit.MILLISECONDS)
-            val (status, body) = call.execute().use { response ->
-                try {
-                    response.code to mapper.readValue(response.body?.string(), ExternalSysResponse::class.java)
-                } catch (e: Exception) {
-                    logger.error("[$accountName] Payment parse error, txId=$txId, payment=$paymentId", e)
-                    return ExternalSysResponse(txId, paymentId, false, e.message)
+            val response = withTimeoutOrNull(remainingMillis) {
+                sendWindow.awaitPermit(task.deadline)
+                if (retryReason == null) {
+                    admission?.release(task.paymentId)
+                    queueWait.record(Duration.ofMillis((now() - task.paymentStartedAt).coerceAtLeast(0)))
                 }
-            }
+                val requestUrl = url.newBuilder()
+                if (providerTimeoutMillis > 0) {
+                    val timeout = minOf(providerTimeoutMillis, task.deadline - now() - RESPONSE_RESERVE_MILLIS)
+                    if (timeout <= 0) throw SocketTimeoutException("Payment deadline expired")
+                    requestUrl.addQueryParameter("timeout", Duration.ofMillis(timeout).toString())
+                }
+                val request = HttpRequest.newBuilder(requestUrl.build().toUri())
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build()
+                retryReason?.let { retryCounters.getValue(it).increment() }
+                exchange(request)
+            } ?: throw HttpTimeoutException("Payment deadline expired")
 
+            val body = try {
+                mapper.readValue(response.body(), ExternalSysResponse::class.java)
+            } catch (e: IOException) {
+                logger.error("[$accountName] Payment parse error, txId=$txId, payment=$paymentId", e)
+                return ExternalSysResponse(txId, paymentId, false, e.message)
+            }
             if (body.result || body.transactionId != txId || body.paymentId != paymentId || now() >= task.deadline) {
                 return body
             }
             retryReason = when {
-                providerTimeoutMillis > 0 && status == HTTP_CLIENT_TIMEOUT && body.message == "Timeout" &&
+                providerTimeoutMillis > 0 && response.statusCode() == HTTP_CLIENT_TIMEOUT && body.message == "Timeout" &&
                     retries < MAX_PROVIDER_TIMEOUT_RETRIES -> RetryReason.PROVIDER_TIMEOUT
                 body.message == "Temporary error" && retries < MAX_TEMPORARY_ERROR_RETRIES &&
                     task.amount >= retryMinAmount -> RetryReason.TEMPORARY_ERROR
                 else -> return body
             }
             retries++
-            logger.info("[$accountName] Retrying payment $paymentId after $retryReason, retry $retries")
+        }
+    }
+
+    private suspend fun exchange(request: HttpRequest): HttpResponse<ByteArray> {
+        val bodyHandler = HttpResponse.BodyHandlers.ofByteArray()
+        val startedAt = System.nanoTime()
+        val exchange = client.sendAsync(request) { info ->
+            val timer = if (info.statusCode() == HTTP_CLIENT_TIMEOUT) timeoutLatency else responseLatency
+            timer.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
+            bodyHandler.apply(info)
+        }
+        try {
+            return exchange.asDeferred().await()
+        } catch (e: CancellationException) {
+            exchange.cancel(true)
+            throw e
+        } catch (e: IOException) {
+            transportErrorLatency.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
+            throw e
         }
     }
 

@@ -5,6 +5,10 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -56,10 +60,17 @@ class PaymentAccountsConfig {
     fun closeAdapters() = adapters.forEach { it.close() }
 
     @Bean
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun paymentJdbcDispatcher(
+        @Value("\${payment.jdbc.parallelism:16}") parallelism: Int,
+    ): CoroutineDispatcher = Dispatchers.IO.limitedParallelism(parallelism)
+
+    @Bean
     fun accountAdapters(
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
         admission: PaymentAdmission,
+        @Qualifier("paymentJdbcDispatcher") jdbcDispatcher: CoroutineDispatcher,
     ): List<PaymentExternalSystemAdapter> {
         require(case7TimeoutMillis >= 0) { "Payment provider timeout must be non-negative" }
         require(case7MinAmount >= 0) { "Minimum payment amount must be non-negative" }
@@ -92,8 +103,9 @@ class PaymentAccountsConfig {
                 paymentProviderHostPort,
                 token,
                 meterRegistry,
-                Duration.ofMillis(rateWindowMillis),
-                admission.takeIf { it.enabled },
+                jdbcDispatcher = jdbcDispatcher,
+                rateWindow = Duration.ofMillis(rateWindowMillis),
+                admission = admission.takeIf { it.enabled },
                 retryMinAmount = retryMinAmount,
                 providerTimeoutMillis = if (it.accountName == "acc-7") case7TimeoutMillis else 0,
                 minAmount = minAmount,

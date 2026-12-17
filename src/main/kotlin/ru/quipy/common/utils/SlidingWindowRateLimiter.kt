@@ -1,5 +1,8 @@
 package ru.quipy.common.utils
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.ArrayDeque
@@ -19,8 +22,7 @@ class SlidingWindowRateLimiter(
     private val windowNanos = window.toNanos()
     private val starts = ArrayDeque<Long>()
     private val lock = ReentrantLock(true)
-    private val sendOrder = ReentrantLock(true)
-    private val changed = lock.newCondition()
+    private val sendOrder = Mutex()
 
     override fun tick(): Boolean = lock.withLock { tryAcquire(System.nanoTime()) }
 
@@ -37,24 +39,17 @@ class SlidingWindowRateLimiter(
         TimeUnit.NANOSECONDS.toMillis(delay + 999_999)
     }
 
-    fun tickBlocking(deadline: Long = Long.MAX_VALUE) {
-        val remaining = deadline - System.currentTimeMillis()
-        if (remaining <= 0 || !sendOrder.tryLock(remaining, TimeUnit.MILLISECONDS)) {
-            throw SocketTimeoutException("Payment deadline expired")
-        }
-        try {
-            lock.withLock {
-                while (true) {
-                    val remainingMillis = deadline - System.currentTimeMillis()
-                    if (remainingMillis <= 0) throw SocketTimeoutException("Payment deadline expired")
-                    val now = System.nanoTime()
-                    if (tryAcquire(now)) return
-                    val waitNanos = windowNanos - (now - starts.first)
-                    changed.awaitNanos(minOf(waitNanos, TimeUnit.MILLISECONDS.toNanos(remainingMillis)))
-                }
+    suspend fun awaitPermit(deadline: Long) = sendOrder.withLock {
+        while (true) {
+            val remainingMillis = deadline - System.currentTimeMillis()
+            if (remainingMillis <= 0) throw SocketTimeoutException("Payment deadline expired")
+            val waitNanos = lock.withLock {
+                val now = System.nanoTime()
+                if (tryAcquire(now)) 0L else windowNanos - (now - starts.first)
             }
-        } finally {
-            sendOrder.unlock()
+            if (waitNanos == 0L) return
+            val waitMillis = TimeUnit.NANOSECONDS.toMillis(waitNanos - 1) + 1
+            delay(minOf(waitMillis, remainingMillis))
         }
     }
 
