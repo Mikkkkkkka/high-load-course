@@ -60,8 +60,9 @@ class APIController(
         val paymentId = UUID.randomUUID()
         if (!paymentAdmission.tryAcquire(paymentId, deadline)) throw PaymentAdmissionRejected()
         try {
-            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
             val createdAt = orderPayer.processPayment(orderId, order.price, paymentId, deadline)
+                ?: throw PaymentAdmissionRejected()
+            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
             return PaymentSubmissionDto(createdAt, paymentId)
         } catch (e: Exception) {
             paymentAdmission.release(paymentId)

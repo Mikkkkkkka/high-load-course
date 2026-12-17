@@ -1,5 +1,6 @@
 package ru.quipy.payments.logic
 
+import ru.quipy.payments.api.PaymentCreatedEvent
 import java.time.Duration
 import java.util.*
 
@@ -7,7 +8,10 @@ interface PaymentService {
     /**
      * Submit payment request to some external service.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+
+    suspend fun submitPaymentRequest(created: PaymentCreatedEvent, paymentStartedAt: Long, deadline: Long) =
+        submitPaymentRequest(created.paymentId, created.amount, paymentStartedAt, deadline)
 }
 
 /**
@@ -17,7 +21,9 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun performPaymentAsync(created: PaymentCreatedEvent, paymentStartedAt: Long, deadline: Long) =
+        performPaymentAsync(created.paymentId, created.amount, paymentStartedAt, deadline)
 
     fun name(): String
 
